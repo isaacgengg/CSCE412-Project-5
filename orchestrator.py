@@ -11,17 +11,20 @@ Deployment is done by the CI/CD pipeline (push to main), not by an agent. Agents
   python orchestrator.py verify                         # Verifier; on failure Diagnoser -> fix -> re-verify
   python orchestrator.py audit                          # Security Agent
   python orchestrator.py plan                           # Planner
+  python orchestrator.py implement "REQUEST"            # Web Developer -> approval -> push -> pipeline -> Verifier
 """
 from __future__ import annotations
 import argparse
 import json
 import sys
+import time
+import urllib.request
 from pathlib import Path
 
 import yaml
 
 from agents import (diagnoser_agent, pipeline_engineer, recovery_agent, security_agent, site_agent,
-                    test_engineer, verifier_agent)
+                    test_engineer, verifier_agent, web_developer)
 from agents.planner import Planner
 from cicd import release
 from core.agent import Approver, Context
@@ -34,7 +37,7 @@ from tools.cicd_tools import CICD
 
 ORCH = "orchestrator"
 COMMANDS = ["release-status", "review-pipeline", "generate-tests", "analyze-release", "rollback",
-            "verify", "audit", "plan"]
+            "verify", "audit", "plan", "implement"]
 
 
 def make_context(label: str, auto_deny: bool) -> Context:
@@ -211,14 +214,82 @@ def cmd_rollback(ctx: Context, aws: AWS, cicd: CICD) -> bool:
     return v["all_passed"]
 
 
+def wait_for_pipeline(ctx: Context, cicd: CICD, sha: str, timeout_s: int = 1800) -> dict | None:
+    """Poll CodePipeline until the execution for this commit finishes."""
+    deadline, last = time.time() + timeout_s, None
+    while time.time() < deadline:
+        ex = next((e for e in cicd.recent_executions(10)["executions"] if e["commit"] == sha), None)
+        status = ex["status"] if ex else "not started"
+        if status != last:
+            ctx.log.agent_log(ORCH, f"pipeline for {sha[:7]}: {status}")
+            last = status
+        if ex and status not in ("InProgress", "Stopping"):
+            return ex
+        time.sleep(20)
+    ctx.log.agent_log(ORCH, f"timed out after {timeout_s}s waiting for the pipeline")
+    return None
+
+
+def live_content_checks(ctx: Context, checks: list[dict]) -> list[dict]:
+    """Deterministic: is each requested snippet on the live page?"""
+    out = []
+    for c in checks:
+        url = f"https://{ctx.cfg.domain}/{c['page'].lstrip('/')}"
+        try:
+            body = urllib.request.urlopen(urllib.request.Request(url, headers={"Cache-Control": "no-cache"}),
+                                          timeout=15).read().decode("utf-8", "replace")
+            found = c["must_contain"] in body
+        except Exception as e:
+            found, url = False, f"{url} ({type(e).__name__}: {e})"
+        out.append({**c, "url": url, "found": found})
+        ctx.log.agent_log(ORCH, f"{'PASS' if found else 'FAIL'}  live {c['page']} contains {c['must_contain']!r}")
+    return out
+
+
+def cmd_implement(ctx: Context, aws: AWS, cicd: CICD, request: str) -> bool:
+    if web_developer.sh("git", "status", "--porcelain", "--", "site/"):
+        ctx.log.agent_log(ORCH, "site/ has uncommitted changes; commit or stash them first")
+        return False
+    web_developer.sh("git", "checkout", "-q", "main")
+    web_developer.sh("git", "pull", "-q", "--ff-only", "origin", "main")
+    task = {"request": request, "domain": ctx.cfg.domain, "live_release": release.current_release()}
+    ctx.bus.send(ORCH, web_developer.NAME, "task", task)
+    report = web_developer.build(ctx).run(task)
+    ctx.bus.send(web_developer.NAME, ORCH, "report", report)
+    sha = report.get("merge_commit") or ""
+    if not report.get("published") or not release.RELEASE_ID.fullmatch(sha):
+        ctx.log.evidence("implement.json", {"request": request, "agent_report": report})
+        ctx.log.agent_log(ORCH, "change was not published; nothing deployed")
+        return False
+    execution = wait_for_pipeline(ctx, cicd, sha)
+    live = release.current_release()
+    content = live_content_checks(ctx, report.get("live_checks", []))
+    ok = bool(execution and execution["status"] == "Succeeded" and live == sha
+              and content and all(c["found"] for c in content))
+    result = {"request": request, "agent_report": report, "pipeline_execution": execution,
+              "live_release": live, "content_checks": content}
+    if execution and execution["status"] == "Succeeded":
+        v = step_verify(ctx, aws, label="after_implement", release_id=live,
+                        context={"request": request, "merge_commit": sha, "content_checks": content})
+        result["verification"] = {"all_passed": v["all_passed"], "failed_checks": v["failed_checks"]}
+        ok = ok and v["all_passed"]
+    elif execution:
+        cmd_analyze_release(ctx, aws, cicd, execution["id"])
+    ctx.log.evidence("implement.json", result)
+    return ok
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="CSCE 412 multi-agent system (Projects 5 and 6)")
     ap.add_argument("command", choices=COMMANDS)
+    ap.add_argument("request", nargs="?", help="implement: the website change to make, in plain English")
     ap.add_argument("--requirements", default=str(ROOT / "requirements.yaml"))
     ap.add_argument("--execution-id", help="analyze-release: pipeline execution ID (default: latest)")
     ap.add_argument("--no-recover", action="store_true", help="verify only; skip diagnosis/fix")
     ap.add_argument("--auto-deny", action="store_true", help="deny every approval prompt (dry run)")
     args = ap.parse_args()
+    if args.command == "implement" and not args.request:
+        ap.error('implement needs a request, e.g. implement "Add a Skills section to about.html"')
 
     ctx = make_context(args.command, args.auto_deny)
     aws, cicd = AWS(ctx.cfg), CICD(ctx.cfg)
@@ -237,6 +308,8 @@ def main() -> int:
         step_plan(ctx, Path(args.requirements))
     elif args.command == "audit":
         ok = step_security(ctx, aws, None)["overall"] != "fail"
+    elif args.command == "implement":
+        ok = cmd_implement(ctx, aws, cicd, args.request)
     elif args.command == "verify":
         rep = step_verify(ctx, aws, label="initial")
         ok = rep["all_passed"] or (not args.no_recover and step_recover(ctx, aws, rep))

@@ -30,6 +30,7 @@ class Tool:
     parameters: dict
     fn: Callable[..., Any]
     consequential: bool = False   # requires human approval
+    preview: Callable[[], str] | None = None   # shown to the approver (e.g. a diff)
 
     def spec(self) -> dict:
         return {"type": "function", "function": {
@@ -47,8 +48,11 @@ class Approver:
         self.log = log
         self.auto_deny = auto_deny
 
-    def ask(self, agent: str, tool: str, args: dict, rationale: str) -> bool:
+    def ask(self, agent: str, tool: str, args: dict, rationale: str, preview: str = "") -> bool:
         print("\n" + "=" * 70)
+        if preview:
+            print(preview)
+            print("-" * 70)
         print(f"APPROVAL REQUIRED  agent={agent}  tool={tool}")
         print(f"arguments: {json.dumps(args)}")
         print(f"rationale: {rationale or '(none given)'}")
@@ -93,7 +97,8 @@ class Agent:
         tool = self.tool_index[tool_name]
         record = {"agent": self.name, "tool": tool_name, "arguments": args,
                   "requested_by": requested_by, "consequential": tool.consequential}
-        if tool.consequential and not self.ctx.approver.ask(self.name, tool_name, args, rationale):
+        if tool.consequential and not self.ctx.approver.ask(
+                self.name, tool_name, args, rationale, tool.preview() if tool.preview else ""):
             result = {"status": "denied_by_human"}
             self.ctx.log.tool({**record, "status": "denied", "result": result})
             self.ctx.log.agent_log(self.name, f"tool {tool_name} DENIED by human")
